@@ -47,7 +47,6 @@ pub fn classify_stakes(
         semantic_name,
         params,
         category,
-        None,
     ) {
         crate::core::authority::auto_review::ToolActionKind::Publish
         | crate::core::authority::auto_review::ToolActionKind::Destructive => {

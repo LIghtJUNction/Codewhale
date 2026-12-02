@@ -91,20 +91,22 @@ impl ToolActionKind {
 
     #[must_use]
     pub fn from_tool_name(tool_name: &str, category: ToolCategory) -> Self {
-        Self::from_tool_call(tool_name, &Value::Null, category, None)
+        Self::from_tool_call(tool_name, &Value::Null, category)
     }
 
-    /// `workspace`, when known, lets a forced delete of a path inside it stay
-    /// ordinary work instead of a catastrophic system-path delete.
-    /// A workspace enables filesystem evidence, so runtime callers must use
-    /// the blocking-pool context constructor. UI-only classification passes
-    /// `None` and does no filesystem I/O.
+    /// Classify without filesystem I/O or workspace path clearance. Runtime
+    /// callers obtain resolved path evidence through the blocking-pool context
+    /// constructor; UI-only classification conservatively clears no paths.
     #[must_use]
-    pub fn from_tool_call(
+    pub fn from_tool_call(tool_name: &str, params: &Value, category: ToolCategory) -> Self {
+        Self::from_tool_call_with_rm_clearance(tool_name, params, category, &HashMap::new())
+    }
+
+    fn from_tool_call_with_rm_clearance(
         tool_name: &str,
         params: &Value,
         category: ToolCategory,
-        workspace: Option<&std::path::Path>,
+        rm_target_clearance: &HashMap<String, bool>,
     ) -> Self {
         let qualified = action_qualified_tool_name(tool_name, params);
         let normalized = qualified.to_ascii_lowercase();
@@ -143,7 +145,7 @@ impl ToolActionKind {
             return Self::Publish;
         }
         if matches!(category, ToolCategory::Shell)
-            && shell_params_are_destructive_like(params, workspace)
+            && shell_params_are_destructive_like(params, rm_target_clearance)
         {
             return Self::Destructive;
         }
@@ -446,6 +448,12 @@ impl<'a> AutoReviewContext<'a> {
             let trusted = workspace
                 .as_deref()
                 .is_some_and(crate::config::is_workspace_trusted);
+            let rm_target_clearance = resolve_rm_target_clearance(
+                get_tool_category_for_call(&tool_name, &params),
+                &params,
+                workspace.as_deref(),
+                |path| path.canonicalize(),
+            );
             AutoReviewContext::<'static>::from_tool_call_inner(
                 Cow::Owned(tool_name),
                 &params,
@@ -453,6 +461,7 @@ impl<'a> AutoReviewContext<'a> {
                 approval_mode,
                 trusted,
                 workspace.as_deref(),
+                &rm_target_clearance,
             )
         })
         .await
@@ -475,6 +484,12 @@ impl<'a> AutoReviewContext<'a> {
         workspace_trusted: bool,
         workspace: Option<&std::path::Path>,
     ) -> Self {
+        let rm_target_clearance = resolve_rm_target_clearance(
+            get_tool_category_for_call(tool_name, params),
+            params,
+            workspace,
+            |path| path.canonicalize(),
+        );
         Self::from_tool_call_inner(
             Cow::Borrowed(tool_name),
             params,
@@ -482,6 +497,7 @@ impl<'a> AutoReviewContext<'a> {
             approval_mode,
             workspace_trusted,
             workspace,
+            &rm_target_clearance,
         )
     }
 
@@ -492,6 +508,7 @@ impl<'a> AutoReviewContext<'a> {
         approval_mode: ApprovalMode,
         workspace_trusted: bool,
         workspace: Option<&std::path::Path>,
+        rm_target_clearance: &HashMap<String, bool>,
     ) -> Self {
         let name = tool_name.as_ref();
         let category = get_tool_category_for_call(name, params);
@@ -504,7 +521,12 @@ impl<'a> AutoReviewContext<'a> {
         } else {
             classify_risk(name, category, params)
         };
-        let action_kind = ToolActionKind::from_tool_call(name, params, category, workspace);
+        let action_kind = ToolActionKind::from_tool_call_with_rm_clearance(
+            name,
+            params,
+            category,
+            rm_target_clearance,
+        );
         Self {
             category,
             risk,
@@ -1554,7 +1576,10 @@ fn shell_params_are_publish_like(params: &Value) -> bool {
 /// any command it could run. This is what keeps the background/headless
 /// durable-review floor armed now that the floor no longer treats every
 /// non-read-only command as destructive (#3883).
-fn shell_params_are_destructive_like(params: &Value, workspace: Option<&std::path::Path>) -> bool {
+fn shell_params_are_destructive_like(
+    params: &Value,
+    rm_target_clearance: &HashMap<String, bool>,
+) -> bool {
     use codewhale_execpolicy::command_safety::{
         SafetyLevel, analyze_command, command_invocations, is_literal_rm_invocation,
     };
@@ -1573,8 +1598,8 @@ fn shell_params_are_destructive_like(params: &Value, workspace: Option<&std::pat
         // earlier command could replace an ancestor (mv and Python can do
         // that just as ln can), invalidating the workspace clearance.
         || command_invocations(command).is_none_or(|argvs| {
-            let workspace = workspace.filter(|_| is_literal_rm_invocation(command));
-            argvs.iter().any(|argv| argv_is_destroyer(argv, workspace))
+            let clearance = is_literal_rm_invocation(command).then_some(rm_target_clearance);
+            argvs.iter().any(|argv| argv_is_destroyer(argv, clearance))
         })
 }
 
@@ -1583,7 +1608,7 @@ fn shell_params_are_destructive_like(params: &Value, workspace: Option<&std::pat
 /// them merely `RequiresApproval`: `dd`/`shred`/`wipefs` onto a device,
 /// `mkfs`, and a forced recursive delete of an absolute path that is not
 /// provably inside a safe workspace (#3883 follow-up).
-fn argv_is_destroyer(argv: &[String], workspace: Option<&std::path::Path>) -> bool {
+fn argv_is_destroyer(argv: &[String], rm_target_clearance: Option<&HashMap<String, bool>>) -> bool {
     let Some((command, args)) = argv.split_first() else {
         return false;
     };
@@ -1606,7 +1631,8 @@ fn argv_is_destroyer(argv: &[String], workspace: Option<&std::path::Path>) -> bo
                         force |= flag.contains('f');
                     }
                     target if target.starts_with('/') => {
-                        outside_target |= !strictly_inside(workspace, target);
+                        outside_target |= !rm_target_clearance
+                            .is_some_and(|clearance| clearance.get(target) == Some(&true));
                     }
                     _ => {}
                 }
@@ -1617,22 +1643,67 @@ fn argv_is_destroyer(argv: &[String], workspace: Option<&std::path::Path>) -> bo
     }
 }
 
+fn resolve_rm_target_clearance(
+    category: ToolCategory,
+    params: &Value,
+    workspace: Option<&std::path::Path>,
+    canonicalize: impl Fn(&std::path::Path) -> std::io::Result<std::path::PathBuf>,
+) -> HashMap<String, bool> {
+    use codewhale_execpolicy::command_safety::{command_invocations, is_literal_rm_invocation};
+    let mut clearance = HashMap::new();
+    if !matches!(category, ToolCategory::Shell) {
+        return clearance;
+    }
+    let Some(workspace) = workspace else {
+        return clearance;
+    };
+    let Some(command) = params
+        .get("command")
+        .or_else(|| params.get("cmd"))
+        .and_then(Value::as_str)
+    else {
+        return clearance;
+    };
+    if !is_literal_rm_invocation(command) {
+        return clearance;
+    }
+    let Some(argvs) = command_invocations(command) else {
+        return clearance;
+    };
+    for argv in argvs {
+        if argv.first().is_none_or(|command| command != "rm") {
+            continue;
+        }
+        for target in argv
+            .into_iter()
+            .skip(1)
+            .filter(|target| target.starts_with('/'))
+        {
+            let inside = strictly_inside(workspace, &target, &canonicalize);
+            clearance
+                .entry(target)
+                .and_modify(|known: &mut bool| *known &= inside)
+                .or_insert(inside);
+        }
+    }
+    clearance
+}
+
 /// Whether absolute `target` provably resolves strictly below a safe
 /// `workspace`. Fails closed: no workspace, a workspace at `/`, home, or a
 /// top-level home folder, a target carrying glob, brace, `~` or `$` (their
 /// expansion is unknowable here, and `<ws>/*` is the whole workspace), a
 /// target that does not exist yet, the workspace root itself, a `..` escape,
 /// or a symlink hop out of it.
-fn strictly_inside(workspace: Option<&std::path::Path>, target: &str) -> bool {
+fn strictly_inside(
+    workspace: &std::path::Path,
+    target: &str,
+    canonicalize: &impl Fn(&std::path::Path) -> std::io::Result<std::path::PathBuf>,
+) -> bool {
     use crate::tools::spec::normalize_path;
-    let Some(workspace) = workspace else {
-        return false;
-    };
     if target.contains(['*', '?', '[', ']', '{', '}', '~', '$'])
         || crate::snapshot::repo::unsafe_workspace_snapshot_reason(
-            &workspace
-                .canonicalize()
-                .unwrap_or_else(|_| workspace.to_path_buf()),
+            &canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf()),
             crate::config::effective_home_dir().as_deref(),
         )
         .is_some()
@@ -1643,12 +1714,12 @@ fn strictly_inside(workspace: Option<&std::path::Path>, target: &str) -> bool {
     let lexical = normalize_path(target);
     // A target that does not exist yet proves nothing about what it will be
     // when `rm` runs (`ln -s / ws/x && rm -rf ws/x/etc`).
-    let Ok(resolved) = target.canonicalize() else {
+    let Ok(resolved) = canonicalize(target) else {
         return false;
     };
     let roots = [
         normalize_path(workspace),
-        workspace.canonicalize().unwrap_or_default(),
+        canonicalize(workspace).unwrap_or_default(),
     ];
     let below = |path: &std::path::Path| {
         roots
@@ -2467,10 +2538,19 @@ mod tests {
         let workspace = tempfile::tempdir().expect("tempdir");
         let root = workspace.path();
         std::fs::create_dir_all(root.join("build")).unwrap();
+        std::fs::create_dir_all(root.join("cache")).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink("/usr", root.join("escape")).unwrap();
         let at = |rel: &str| root.join(rel).display().to_string();
         assert!(!destroyer_held(root, &format!("rm -rf {}", at("build"))));
+        assert!(!destroyer_held(
+            root,
+            &format!("rm -rf {} {}", at("build"), at("cache"))
+        ));
+        assert!(destroyer_held(
+            root,
+            &format!("rm -rf {} /usr", at("build"))
+        ));
         assert!(destroyer_held(root, &format!("rm -rf {}", root.display())));
         assert!(destroyer_held(
             root,
@@ -2479,6 +2559,46 @@ mod tests {
         #[cfg(unix)]
         assert!(destroyer_held(root, &format!("rm -rf {}/", at("escape"))));
         assert!(destroyer_held(root, "rm -rf /usr"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repeated_rm_target_resolution_failure_keeps_clearance_closed() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let target = workspace.path().join("build");
+        std::fs::create_dir(&target).unwrap();
+        let target_text = target.display().to_string();
+        let params = json!({"command": format!("rm -rf {target_text} {target_text}")});
+
+        for failing_call in [1, 2] {
+            let target_calls = std::cell::Cell::new(0);
+            let clearance = resolve_rm_target_clearance(
+                ToolCategory::Shell,
+                &params,
+                Some(workspace.path()),
+                |path| {
+                    if path == target.as_path() {
+                        let call = target_calls.get() + 1;
+                        target_calls.set(call);
+                        if call == failing_call {
+                            return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+                        }
+                    }
+                    path.canonicalize()
+                },
+            );
+            assert_eq!(target_calls.get(), 2);
+            assert_eq!(clearance.get(&target_text), Some(&false));
+            assert_eq!(
+                ToolActionKind::from_tool_call_with_rm_clearance(
+                    "exec_shell",
+                    &params,
+                    ToolCategory::Shell,
+                    &clearance,
+                ),
+                ToolActionKind::Destructive,
+            );
+        }
     }
 
     /// Second review of 05264125e: once `rm -rf /` stopped matching every
@@ -2538,8 +2658,20 @@ mod tests {
         for command in [
             format!("sudo --chroot=/other-root rm -rf {build}"),
             format!("sudo --chroot=/other-root rm -r -f {build}"),
+            format!("sudo rm -rf {build}"),
+            format!("bash -c 'rm -rf {build}'"),
+            format!("timeout 5 rm -rf {build}"),
         ] {
             assert!(destroyer_held(workspace.path(), &command), "{command}");
+            assert!(
+                resolve_rm_target_clearance(
+                    ToolCategory::Shell,
+                    &json!({"command": command}),
+                    Some(workspace.path()),
+                    |_| panic!("wrapped commands must not resolve workspace paths"),
+                )
+                .is_empty()
+            );
         }
     }
 
@@ -2560,6 +2692,15 @@ mod tests {
                 "mv {ws}/build {ws}/saved && mv {ws}/link {ws}/build && rm {flags} {ws}/build/data"
             );
             assert!(destroyer_held(root, &command), "{command}");
+            assert!(
+                resolve_rm_target_clearance(
+                    ToolCategory::Shell,
+                    &json!({"command": command}),
+                    Some(root),
+                    |_| panic!("composed commands must not resolve workspace paths"),
+                )
+                .is_empty()
+            );
         }
         // Exercise only the harmless rebinding, never the destructive command:
         // the path checked inside the workspace would now delete outside it.
@@ -3477,6 +3618,36 @@ mod tests {
             context.workspace_trusted,
             "worker must read the sealed trust file"
         );
+
+        #[cfg(unix)]
+        {
+            let target = workspace.path().join("build");
+            std::fs::create_dir(&target).unwrap();
+            let params = json!({"command": format!("rm -rf {}", target.display())});
+            let context = tokio::time::timeout(
+                Duration::from_secs(2),
+                AutoReviewContext::from_tool_call_async(
+                    "exec_shell",
+                    &params,
+                    RunOrigin::Background,
+                    ApprovalMode::Suggest,
+                    Some(workspace.path()),
+                ),
+            )
+            .await
+            .expect("rm evidence must retain the sealed worker environment")
+            .expect("rm evidence");
+            assert_eq!(context.action_kind, ToolActionKind::Shell);
+            assert!(
+                !AutoReviewPolicy::default()
+                    .evaluate(&context)
+                    .built_in_safety_gate
+            );
+            assert_eq!(
+                ToolActionKind::from_tool_call("exec_shell", &params, ToolCategory::Shell),
+                ToolActionKind::Destructive,
+            );
+        }
     }
 
     #[cfg(unix)]
